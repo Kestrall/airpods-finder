@@ -12,6 +12,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.location.LocationManager;
 import android.media.AudioManager;
 import android.media.ToneGenerator;
@@ -19,13 +20,15 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
+import android.view.Window;
 import android.view.WindowManager;
-import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
@@ -40,20 +43,18 @@ import java.util.Map;
  * (« proximity pairing », envoyées par les AirPods et Beats) et transforme le signal en jeu du « chaud / froid ».
  *
  * Deux formes d'annonce :
- *  - 25 octets (près de l'iPhone propriétaire) : modèle, batteries gauche / droite / boîtier, couvercle ;
+ *  - 25 octets (près de l'iPhone propriétaire) : modèle, batteries écouteurs / boîtier ;
  *  - 17 octets (loin de leur iPhone) : chiffrée, rien de lisible.
- * L'adresse Bluetooth change toutes les ~15 min : on suit donc « le plus fort » de la catégorie choisie,
- * ou une adresse précise touchée dans la liste.
+ * L'adresse Bluetooth change toutes les ~15 min : on suit donc « le plus fort », ou une adresse touchée dans la liste.
  */
 public class MainActivity extends Activity {
     static final int APPLE = 0x004C;
     static final long FORGET_MS = 8000;
+    static final int BG_TOP = 0xFF1A1240, BG_BOTTOM = 0xFF07161F, CARD = 0x1FFFFFFF, MUTED = 0xFF9AA3C7;
 
     static class Dev {
         String mac, kind, extra = "";
-        boolean away;
         double ema = Double.NaN;
-        int raw;
         long seen;
     }
 
@@ -61,66 +62,81 @@ public class MainActivity extends Activity {
     final Handler ui = new Handler(Looper.getMainLooper());
     BluetoothLeScanner scanner;
     ToneGenerator tone;
+    Vibrator vib;
     boolean sound = true, scanning;
     String locked;              // adresse suivie (null = la plus forte)
 
-    TextView big, status, hint;
-    ProgressBar bar;
+    RadarView radar;
+    TextView status;
     LinearLayout list;
-    Button soundBtn;
+    TextView soundBtn, autoBtn;
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        Window w = getWindow();
+        w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        w.setStatusBarColor(BG_TOP);
+        w.setNavigationBarColor(BG_BOTTOM);
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(24), dp(16), dp(16));
-        root.setBackgroundColor(Color.rgb(18, 18, 22));
+        root.setPadding(dp(20), dp(20), dp(20), dp(12));
+        root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{BG_TOP, BG_BOTTOM}));
 
-        TextView title = text("Trouve AirPods", 22, Color.WHITE);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        TextView title = text("Trouve AirPods", 26, Color.WHITE);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         root.addView(title);
-        status = text("Démarrage…", 14, Color.LTGRAY);
+        status = text("Démarrage…", 14, MUTED);
         root.addView(status);
 
-        big = text("—", 64, Color.WHITE);
-        big.setGravity(Gravity.CENTER);
-        big.setTypeface(Typeface.DEFAULT_BOLD);
-        root.addView(big, new LinearLayout.LayoutParams(-1, -2));
-        hint = text("", 18, Color.WHITE);
-        hint.setGravity(Gravity.CENTER);
-        root.addView(hint);
-        bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        bar.setMax(60);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(28));
-        lp.setMargins(0, dp(12), 0, dp(12));
-        root.addView(bar, lp);
+        radar = new RadarView(this);
+        FrameLayout holder = new FrameLayout(this);
+        holder.addView(radar, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, 0, 1.25f);
+        rp.setMargins(0, dp(8), 0, dp(8));
+        root.addView(holder, rp);
 
         LinearLayout row = new LinearLayout(this);
-        soundBtn = new Button(this);
-        soundBtn.setText("Son : oui");
-        soundBtn.setOnClickListener(v -> { sound = !sound; soundBtn.setText(sound ? "Son : oui" : "Son : non"); });
-        Button auto = new Button(this);
-        auto.setText("Suivre le plus fort");
-        auto.setOnClickListener(v -> locked = null);
-        row.addView(soundBtn, new LinearLayout.LayoutParams(0, -2, 1));
-        row.addView(auto, new LinearLayout.LayoutParams(0, -2, 1));
+        soundBtn = pill("🔊  Son");
+        soundBtn.setOnClickListener(v -> { sound = !sound; refreshButtons(); });
+        autoBtn = pill("🎯  Le plus fort");
+        autoBtn.setOnClickListener(v -> { locked = null; refreshButtons(); });
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0, dp(48), 1);
+        bp.setMargins(0, 0, dp(6), 0);
+        row.addView(soundBtn, bp);
+        LinearLayout.LayoutParams bp2 = new LinearLayout.LayoutParams(0, dp(48), 1);
+        bp2.setMargins(dp(6), 0, 0, 0);
+        row.addView(autoBtn, bp2);
         root.addView(row);
 
-        root.addView(text("Écouteurs Apple captés (touchez une ligne pour la suivre) :", 13, Color.GRAY));
+        TextView lt = text("ÉCOUTEURS CAPTÉS", 12, MUTED);
+        lt.setLetterSpacing(0.12f);
+        lt.setPadding(dp(4), dp(18), 0, dp(6));
+        root.addView(lt);
         ScrollView sv = new ScrollView(this);
         list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
         sv.addView(list);
         root.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1));
-        root.addView(text("Astuce : téléphone à plat, avancez lentement, le chiffre monte (vers -40) quand on approche. "
-                + "Tournez-vous sur place : votre corps bloque le signal dans la mauvaise direction.", 12, Color.GRAY));
+        TextView tip = text("Avancez lentement, téléphone à plat. Tournez-vous sur place : votre corps bloque le signal.",
+                12, MUTED);
+        tip.setGravity(Gravity.CENTER);
+        tip.setPadding(0, dp(8), 0, 0);
+        root.addView(tip);
         setContentView(root);
 
-        tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 90);
+        tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 80);
+        vib = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+        refreshButtons();
         ui.post(beeper);
         ui.post(refresher);
+    }
+
+    void refreshButtons() {
+        style(soundBtn, sound);
+        soundBtn.setText(sound ? "🔊  Son" : "🔇  Muet");
+        style(autoBtn, locked == null);
     }
 
     @Override
@@ -138,19 +154,19 @@ public class MainActivity extends Activity {
     void start() {
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION}, 1);
-            status.setText("Autorisez la localisation (obligatoire pour le Bluetooth sur Android).");
+            status.setText("Autorisez la localisation (Android l'exige pour le Bluetooth)");
             return;
         }
         BluetoothAdapter ad = BluetoothAdapter.getDefaultAdapter();
-        if (ad == null) { status.setText("Pas de Bluetooth sur ce téléphone."); return; }
+        if (ad == null) { status.setText("Pas de Bluetooth sur ce téléphone"); return; }
         if (!ad.isEnabled()) {
-            status.setText("Activez le Bluetooth.");
+            status.setText("Activez le Bluetooth");
             startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE));
             return;
         }
         LocationManager lm = (LocationManager) getSystemService(LOCATION_SERVICE);
         if (lm != null && !lm.isLocationEnabled()) {
-            status.setText("Activez la localisation (Android l'exige pour scanner le Bluetooth).");
+            status.setText("Activez la localisation (Android l'exige pour le Bluetooth)");
             startActivity(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
             return;
         }
@@ -158,11 +174,9 @@ public class MainActivity extends Activity {
         scanner = ad.getBluetoothLeScanner();
         List<ScanFilter> f = Collections.singletonList(
                 new ScanFilter.Builder().setManufacturerData(APPLE, new byte[0]).build());
-        ScanSettings s = new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-                .setReportDelay(0).build();
+        ScanSettings s = new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build();
         scanner.startScan(f, s, cb);
         scanning = true;
-        status.setText("Écoute en cours…");
     }
 
     void stop() {
@@ -187,7 +201,7 @@ public class MainActivity extends Activity {
             for (int j = 0; j + 1 < md.length; ) {
                 int at = md[j] & 0xFF, al = md[j + 1] & 0xFF;
                 if (at == 0x07 && j + 2 + al <= md.length) {
-                    seen(r, md, j + 2, al);
+                    seen(r.getDevice().getAddress(), r.getRssi(), md, j + 2, al);
                     return;
                 }
                 j += 2 + al;
@@ -196,29 +210,24 @@ public class MainActivity extends Activity {
 
         @Override
         public void onScanFailed(int code) {
-            ui.post(() -> status.setText("Échec du scan (code " + code + "). Relancez l'appli."));
+            ui.post(() -> status.setText("Échec du scan (code " + code + "), relancez l'appli"));
             scanning = false;
         }
     };
 
-    void seen(ScanResult r, byte[] md, int o, int len) {
-        String mac = r.getDevice().getAddress();
-        int rssi = r.getRssi();
+    void seen(String mac, int rssi, byte[] md, int o, int len) {
         ui.post(() -> {
             Dev d = devs.get(mac);
             if (d == null) { d = new Dev(); d.mac = mac; devs.put(mac, d); }
-            d.away = len == 0x11;
-            if (d.away) {
-                d.kind = "Écouteurs Apple (loin de leur iPhone)";
+            if (len == 0x11) {
+                d.kind = "AirPods loin de leur iPhone";
             } else if (len >= 7) {
-                int model = (md[o + 1] & 0xFF) << 8 | (md[o + 2] & 0xFF);
-                d.kind = model(model);
-                int l = md[o + 4] >> 4 & 0xF, rr = md[o + 4] & 0xF, c = md[o + 5] & 0xF;
-                d.extra = "écouteurs " + batt(l) + " / " + batt(rr) + " · boîtier " + batt(c);
+                d.kind = model((md[o + 1] & 0xFF) << 8 | (md[o + 2] & 0xFF));
+                d.extra = "🎧 " + batt(md[o + 4] >> 4 & 0xF) + " · " + batt(md[o + 4] & 0xF)
+                        + "   🔋 boîtier " + batt(md[o + 5] & 0xF);
             } else {
                 d.kind = "Écouteurs Apple";
             }
-            d.raw = rssi;
             d.ema = Double.isNaN(d.ema) ? rssi : d.ema * 0.7 + rssi * 0.3;  // lisse les sauts du signal
             d.seen = SystemClock.elapsedRealtime();
         });
@@ -235,7 +244,7 @@ public class MainActivity extends Activity {
             case 0x0E20: return "AirPods Pro";
             case 0x1420: case 0x2420: return "AirPods Pro 2";
             case 0x0A20: case 0x1F20: return "AirPods Max";
-            default: return String.format("Écouteurs Apple (modèle %04x)", m);
+            default: return "Écouteurs Apple";
         }
     }
 
@@ -248,48 +257,72 @@ public class MainActivity extends Activity {
         return best;
     }
 
+    static int heat(double v) {
+        return v >= -50 ? 0xFFFF4D5E : v >= -65 ? 0xFFFF9F43 : v >= -78 ? 0xFFFFD93D : 0xFF4DA3FF;
+    }
+
+    static String word(double v) {
+        return v >= -50 ? "Brûlant !" : v >= -65 ? "Chaud" : v >= -78 ? "Tiède" : "Froid";
+    }
+
     final Runnable refresher = new Runnable() {
         @Override
         public void run() {
             Dev t = target();
-            if (t == null) {
-                big.setText("—");
-                big.setTextColor(Color.GRAY);
-                hint.setText(scanning ? "Rien capté. Bougez dans la maison." : "");
-                bar.setProgress(0);
-            } else {
-                int v = (int) Math.round(t.ema);
-                big.setText(v + " dBm");
-                int p = Math.max(0, Math.min(60, v + 100));
-                bar.setProgress(p);
-                int col = v >= -50 ? Color.rgb(255, 70, 60) : v >= -65 ? Color.rgb(255, 160, 40)
-                        : v >= -78 ? Color.rgb(240, 220, 60) : Color.rgb(90, 160, 255);
-                big.setTextColor(col);
-                hint.setText(v >= -50 ? "Brûlant : moins d'un mètre !" : v >= -65 ? "Chaud : quelques mètres"
-                        : v >= -78 ? "Tiède : même zone de la maison" : "Froid : loin");
-            }
+            radar.set(t == null ? Double.NaN : t.ema, scanning);
             list.removeAllViews();
             List<Dev> all = new ArrayList<>(devs.values());
             all.sort((a, c) -> Double.compare(c.ema, a.ema));
-            for (Dev d : all) {
-                boolean on = t == d;
-                TextView tv = text((on ? "▶ " : "") + d.kind + "\n" + d.mac + " · " + Math.round(d.ema) + " dBm"
-                        + (d.extra.isEmpty() ? "" : " · " + d.extra), 15, on ? Color.WHITE : Color.LTGRAY);
-                tv.setPadding(0, dp(8), 0, dp(8));
-                tv.setOnClickListener(v -> locked = d.mac);
-                list.addView(tv);
+            for (Dev d : all) list.addView(card(d, d == t));
+            if (all.isEmpty()) {
+                TextView e = text(scanning ? "Rien pour l'instant… promenez-vous dans la maison." : "", 14, MUTED);
+                e.setPadding(dp(4), dp(8), 0, 0);
+                list.addView(e);
             }
             if (locked != null && !devs.containsKey(locked)) {
-                status.setText("L'adresse suivie a disparu (elle change toutes les ~15 min) : retour au plus fort.");
-                locked = null;
-            } else if (scanning) {
-                status.setText(locked != null ? "Suivi : " + locked : "Suivi : le signal le plus fort");
+                locked = null;  // l'adresse a tourné (~15 min) : retour au plus fort
+                refreshButtons();
             }
+            if (scanning) status.setText(locked != null ? "Suivi de " + locked : "J'écoute le Bluetooth autour de vous");
             ui.postDelayed(this, 300);
         }
     };
 
-    // Bip de plus en plus rapide quand on se rapproche
+    View card(Dev d, boolean on) {
+        LinearLayout c = new LinearLayout(this);
+        c.setGravity(Gravity.CENTER_VERTICAL);
+        c.setPadding(dp(14), dp(12), dp(14), dp(12));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(16));
+        bg.setColor(on ? 0x33FFFFFF : CARD);
+        if (on) bg.setStroke(dp(2), heat(d.ema));
+        c.setBackground(bg);
+        View dot = new View(this);
+        GradientDrawable dd = new GradientDrawable();
+        dd.setShape(GradientDrawable.OVAL);
+        dd.setColor(heat(d.ema));
+        dot.setBackground(dd);
+        LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(dp(12), dp(12));
+        dl.setMargins(0, 0, dp(12), 0);
+        c.addView(dot, dl);
+        LinearLayout mid = new LinearLayout(this);
+        mid.setOrientation(LinearLayout.VERTICAL);
+        TextView name = text(d.kind, 16, Color.WHITE);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        mid.addView(name);
+        mid.addView(text(d.extra.isEmpty() ? d.mac : d.extra, 13, MUTED));
+        c.addView(mid, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView db = text(Math.round(d.ema) + " dBm", 15, heat(d.ema));
+        db.setTypeface(Typeface.DEFAULT_BOLD);
+        c.addView(db);
+        c.setOnClickListener(v -> { locked = d.mac; refreshButtons(); });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.setMargins(0, 0, 0, dp(8));
+        c.setLayoutParams(lp);
+        return c;
+    }
+
+    // Bip (et vibration tout près) de plus en plus rapide quand on se rapproche
     final Runnable beeper = new Runnable() {
         @Override
         public void run() {
@@ -299,10 +332,28 @@ public class MainActivity extends Activity {
                 double v = Math.max(-100, Math.min(-40, t.ema));
                 delay = (long) (80 + (1 - (v + 100) / 60.0) * 1400);  // -40 dBm : 80 ms, -100 dBm : 1,5 s
                 if (sound) tone.startTone(ToneGenerator.TONE_PROP_BEEP, 60);
+                if (v >= -50 && vib != null) vib.vibrate(VibrationEffect.createOneShot(40, 120));
             }
             ui.postDelayed(this, delay);
         }
     };
+
+    TextView pill(String s) {
+        TextView t = text(s, 15, Color.WHITE);
+        t.setGravity(Gravity.CENTER);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        return t;
+    }
+
+    void style(TextView t, boolean on) {
+        GradientDrawable g = on
+                ? new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{0xFF6A3BEA, 0xFF14B8A6})
+                : new GradientDrawable();
+        if (!on) g.setColor(CARD);
+        g.setCornerRadius(dp(24));
+        t.setBackground(g);
+        t.setTextColor(on ? Color.WHITE : MUTED);
+    }
 
     TextView text(String s, float sp, int color) {
         TextView t = new TextView(this);
